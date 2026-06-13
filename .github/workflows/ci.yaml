@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
@@ -17,14 +18,18 @@ jobs:
     container:
       image: ros:jazzy-ros-base
     steps:
+      # Checkout into src/ so colcon's build/install/log dirs stay outside
+      # the package source tree (the ament linters scan it recursively)
       - uses: actions/checkout@v4
+        with:
+          path: src/ros2_diag_tui
 
       - name: Install lint dependencies
         run: |
           apt-get update
           apt-get install -y python3-pip python3-colcon-common-extensions
           rosdep update
-          rosdep install --from-paths . --ignore-src -r -y
+          rosdep install --from-paths src --ignore-src -r -y
 
       - name: Run ament lint tests
         run: |
@@ -46,12 +51,14 @@ jobs:
       image: ros:${{ matrix.ros_distro }}-ros-base
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: src/ros2_diag_tui
 
       - name: Cache apt packages
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-${{ matrix.ros_distro }}-${{ hashFiles('package.xml') }}
+          key: apt-${{ matrix.ros_distro }}-${{ hashFiles('src/ros2_diag_tui/package.xml') }}
           restore-keys: |
             apt-${{ matrix.ros_distro }}-
 
@@ -60,7 +67,7 @@ jobs:
           apt-get update
           apt-get install -y python3-pip python3-colcon-common-extensions
           rosdep update
-          rosdep install --from-paths . --ignore-src -r -y
+          rosdep install --from-paths src --ignore-src -r -y
 
       - name: Build
         run: |

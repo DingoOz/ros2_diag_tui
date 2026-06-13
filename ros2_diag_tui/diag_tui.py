@@ -1,4 +1,23 @@
 #!/usr/bin/env python3
+# Copyright 2025 Nigel Hayward-Smith
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+# THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
 """
 ROS2 Diagnostics TUI - A comprehensive diagnostic tool for ROS2 robot monitoring.
 
@@ -17,7 +36,9 @@ Configuration is loaded from config/<robot>.yaml in the package share directory.
 """
 
 import argparse
+from collections import deque
 import curses
+from dataclasses import dataclass
 import glob as glob_module
 import logging
 import math
@@ -29,24 +50,21 @@ import sys
 import termios
 import threading
 import time
-from collections import deque
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Twist
 from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid, Odometry
-from sensor_msgs.msg import Image, Imu, JointState, Joy, LaserScan
-from tf2_ros import Buffer, TransformListener
-from tf2_ros import ConnectivityException, ExtrapolationException, LookupException
-
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Image, Imu, JointState, Joy, LaserScan
+from tf2_ros import Buffer, TransformListener
+from tf2_ros import ConnectivityException, ExtrapolationException, LookupException
+import yaml
 
 # =============================================================================
 # Constants
@@ -69,13 +87,26 @@ RATE_WARNING_THRESHOLD = 0.8  # Warn if rate < 80% expected
 RATE_CRITICAL_THRESHOLD = 0.5  # Critical if rate < 50% expected
 
 
+def quat_to_yaw(q) -> float:
+    """Extract yaw (rotation about z) from a quaternion message."""
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
 def get_ros_ws_src_path() -> str:
-    """Get the ROS workspace src path dynamically.
+    """
+    Get the ROS workspace src path dynamically.
 
     Attempts to find the path by:
-    1. Walking up from this file's location to find ros_ws/src
-    2. Returning empty string if walking fails
+    1. Using the ROS_WS_SRC environment variable if set
+    2. Walking up from this file's location to find ros_ws/src
+    3. Returning empty string if both fail
     """
+    env_path = os.environ.get('ROS_WS_SRC', '')
+    if env_path and os.path.isdir(env_path):
+        return env_path
+
     # Walk up from this file to find the ros_ws/src directory
     path = os.path.dirname(os.path.abspath(__file__))
     for _ in range(10):  # limit depth to avoid infinite loop
@@ -103,7 +134,8 @@ def get_ros_ws_src_path() -> str:
 
 
 def discover_robot_configs() -> List[str]:
-    """Scan the package config directory for available robot config files.
+    """
+    Scan the package config directory for available robot config files.
 
     Returns a sorted list of robot names (filename stems).
     """
@@ -119,8 +151,25 @@ def discover_robot_configs() -> List[str]:
         return []
 
 
+def merge_config(defaults: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Merge a loaded config with defaults.
+
+    Top-level keys missing from the config are taken from defaults.
+    The 'settings' section is deep-merged so a partial settings block in a
+    robot YAML cannot cause missing-key errors at startup.
+    """
+    merged = dict(config)
+    for key, value in defaults.items():
+        if key not in merged:
+            merged[key] = value
+    merged['settings'] = {**defaults['settings'], **(config.get('settings') or {})}
+    return merged
+
+
 def load_config(robot_name: str = 'turtlebot3') -> Dict[str, Any]:
-    """Load configuration from the package's config file for the given robot.
+    """
+    Load configuration from the package's config file for the given robot.
 
     Returns a dictionary with keys: monitored_topics, tf_frames, lifecycle_nodes.
     Falls back to defaults if config file is not found.
@@ -248,11 +297,7 @@ def load_config(robot_name: str = 'turtlebot3') -> Dict[str, Any]:
             with open(config_path, 'r') as f:
                 config = yaml.safe_load(f)
                 if config:
-                    # Merge with defaults for any missing keys
-                    for key in defaults:
-                        if key not in config:
-                            config[key] = defaults[key]
-                    return config
+                    return merge_config(defaults, config)
     except Exception as e:
         logger.warning(
             f"Failed to load config file for '{robot_name}', using defaults: {e}"
@@ -286,7 +331,7 @@ class TopicStatus:
     @property
     def status(self) -> str:
         """Determine status based on rate and staleness."""
-        now = time.time()
+        now = time.monotonic()
         if self.msg_count == 0:
             return 'NONE'
         if now - self.last_msg_time > self.stale_data_timeout:
@@ -450,6 +495,9 @@ class DiagTUINode(Node):
 
         # Callback group for service calls
         self.cb_group = ReentrantCallbackGroup()
+        # Timers must not re-enter themselves (a slow TF check cycle would
+        # otherwise run concurrently with the next one and race on statuses)
+        self.timer_cb_group = MutuallyExclusiveCallbackGroup()
 
         # Lock for thread-safe access to status data
         self._status_lock = threading.Lock()
@@ -467,6 +515,7 @@ class DiagTUINode(Node):
         self.lidar_view_active = False  # Set by TUI to gate scan data storage
         self.map_grid = MapGridData()
         self.map_view_active = False  # Set by TUI to gate grid data storage
+        self.map_robot_pose: Optional[tuple] = None  # (x, y, yaw) in map frame
         self.config_file_statuses: List[ConfigFileStatus] = []
         self.cmd_vel_status = CmdVelStatus()
         self.event_log: deque = deque(maxlen=200)
@@ -498,18 +547,21 @@ class DiagTUINode(Node):
 
         # Create timers for periodic checks
         self.tf_timer = self.create_timer(
-            self.tf_check_interval, self._check_tf_frames, callback_group=self.cb_group
+            self.tf_check_interval,
+            self._check_tf_frames,
+            callback_group=self.timer_cb_group,
         )
         self.lifecycle_timer = self.create_timer(
             self.lifecycle_check_interval,
             self._check_lifecycle_nodes,
-            callback_group=self.cb_group,
+            callback_group=self.timer_cb_group,
         )
 
         self.get_logger().info('ROS2 diagnostics TUI node started')
 
     def _setup_topic_monitoring(self):
-        """Set up subscribers for all monitored topics.
+        """
+        Set up subscribers for all monitored topics.
 
         Note: Subscribing to topics like LaserScan does add some bandwidth overhead,
         but the callbacks only record timestamps for rate calculation - the actual
@@ -532,8 +584,8 @@ class DiagTUINode(Node):
                 name=name,
                 topic=topic,
                 msg_type=msg_type,
-                expected_hz=topic_cfg['expected_hz'],
-                critical=topic_cfg['critical'],
+                expected_hz=topic_cfg.get('expected_hz', 0.0),
+                critical=topic_cfg.get('critical', True),
                 stale_data_timeout=self.stale_data_timeout,
                 rate_warning_threshold=self.rate_warning_threshold,
                 rate_critical_threshold=self.rate_critical_threshold,
@@ -609,7 +661,8 @@ class DiagTUINode(Node):
 
     @staticmethod
     def _estimate_msg_size(msg) -> int:
-        """Estimate serialized message size from message fields.
+        """
+        Estimate serialized message size from message fields.
 
         Uses knowledge of ROS2 CDR serialization sizes rather than Python
         object overhead (which sys.getsizeof returns).
@@ -639,8 +692,8 @@ class DiagTUINode(Node):
         return 256  # Reasonable default for unknown types
 
     def _topic_callback(self, topic_name: str, msg=None):
-        """Generic callback for topic monitoring. Optionally stores message summary."""
-        now = time.time()
+        """Record a message arrival; optionally store a message summary."""
+        now = time.monotonic()
         msg_size = self._estimate_msg_size(msg) if msg is not None else 0
         with self._status_lock:
             status = self.topic_statuses[topic_name]
@@ -653,12 +706,12 @@ class DiagTUINode(Node):
                 self._store_message_summary(topic_name, msg)
 
     def _joy_callback(self, msg, topic_name: str):
-        """Callback for Joy topic - records rate and captures axes/buttons."""
+        """Record rate and capture axes/buttons from a Joy message."""
         self._topic_callback(topic_name, msg)
         with self._status_lock:
             self.joystick_status.num_axes = len(msg.axes)
             self.joystick_status.num_buttons = len(msg.buttons)
-            self.joystick_status.last_msg_time = time.time()
+            self.joystick_status.last_msg_time = time.monotonic()
             self.last_messages[topic_name] = {
                 'axes': [round(a, 3) for a in msg.axes],
                 'buttons': list(msg.buttons),
@@ -705,13 +758,13 @@ class DiagTUINode(Node):
         self.last_messages[topic_name] = summary
 
     def _cmd_vel_callback(self, msg, topic_name: str):
-        """Callback for Twist (cmd_vel) topic - records rate and captures velocities."""
+        """Record rate and capture velocities from a Twist (cmd_vel) message."""
         self._topic_callback(topic_name, msg)
         with self._status_lock:
             self.cmd_vel_status.linear_x = msg.linear.x
             self.cmd_vel_status.linear_y = msg.linear.y
             self.cmd_vel_status.angular_z = msg.angular.z
-            self.cmd_vel_status.last_time = time.time()
+            self.cmd_vel_status.last_time = time.monotonic()
             self.last_messages[topic_name] = {
                 'linear.x': msg.linear.x,
                 'linear.y': msg.linear.y,
@@ -722,7 +775,8 @@ class DiagTUINode(Node):
             }
 
     def _scan_callback(self, msg, topic_name: str):
-        """Callback for LaserScan topic - records rate and optionally stores scan data.
+        """
+        Record rate and optionally store scan data from a LaserScan message.
 
         Scan data (ranges array) is only copied when the LiDAR view is active,
         reducing bandwidth and memory overhead during normal dashboard use.
@@ -746,10 +800,11 @@ class DiagTUINode(Node):
             self.lidar_scan.angle_increment = msg.angle_increment
             self.lidar_scan.range_min = msg.range_min
             self.lidar_scan.range_max = msg.range_max
-            self.lidar_scan.timestamp = time.time()
+            self.lidar_scan.timestamp = time.monotonic()
 
     def _map_callback(self, msg, topic_name: str):
-        """Callback for OccupancyGrid topic - records rate and optionally stores grid data.
+        """
+        Record rate and optionally store grid data from an OccupancyGrid message.
 
         Grid data is only copied when the map view is active,
         reducing memory overhead during normal dashboard use.
@@ -757,11 +812,7 @@ class DiagTUINode(Node):
         self._topic_callback(topic_name, msg)
         if not self.map_view_active:
             return
-        # Extract yaw from origin quaternion
-        q = msg.info.origin.orientation
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        origin_yaw = math.atan2(siny_cosp, cosy_cosp)
+        origin_yaw = quat_to_yaw(msg.info.origin.orientation)
         with self._status_lock:
             self.map_grid.width = msg.info.width
             self.map_grid.height = msg.info.height
@@ -770,7 +821,7 @@ class DiagTUINode(Node):
             self.map_grid.origin_y = msg.info.origin.position.y
             self.map_grid.origin_yaw = origin_yaw
             self.map_grid.data = list(msg.data)
-            self.map_grid.timestamp = time.time()
+            self.map_grid.timestamp = time.monotonic()
 
     def _check_joystick_device(self):
         """Check if a joystick device is physically connected."""
@@ -786,7 +837,7 @@ class DiagTUINode(Node):
 
             # Determine connection type from local device + message flow
             joy_active = self.joystick_status.last_msg_time > 0 and (
-                time.time() - self.joystick_status.last_msg_time
+                time.monotonic() - self.joystick_status.last_msg_time
                 < self.stale_data_timeout
             )
             if self.joystick_status.device_connected and joy_active:
@@ -893,8 +944,8 @@ class DiagTUINode(Node):
                 TFStatus(
                     parent=tf_cfg['parent'],
                     child=tf_cfg['child'],
-                    description=tf_cfg['description'],
-                    critical=tf_cfg['critical'],
+                    description=tf_cfg.get('description', ''),
+                    critical=tf_cfg.get('critical', True),
                 )
             )
 
@@ -960,6 +1011,27 @@ class DiagTUINode(Node):
                         tf_status.connected = True
                         tf_status.error_msg = ''
 
+        # Cache the robot pose for the map overlay so the draw loop never
+        # blocks on a TF lookup
+        if self.map_view_active:
+            pose = None
+            try:
+                t = self.tf_buffer.lookup_transform(
+                    'map',
+                    'base_link',
+                    rclpy.time.Time(),
+                    timeout=rclpy.duration.Duration(seconds=0.05),
+                )
+                pose = (
+                    t.transform.translation.x,
+                    t.transform.translation.y,
+                    quat_to_yaw(t.transform.rotation),
+                )
+            except Exception:
+                pass
+            with self._status_lock:
+                self.map_robot_pose = pose
+
         # Build the TF tree from the buffer
         self._build_tf_tree()
 
@@ -970,7 +1042,8 @@ class DiagTUINode(Node):
         self._check_transitions()
 
     def _build_tf_tree(self):
-        """Build a hierarchical TF tree from the tf2 buffer.
+        """
+        Build a hierarchical TF tree from the tf2 buffer.
 
         Uses all_frames_as_yaml() to discover all frames and their parent relationships,
         then checks transform freshness for each pair.
@@ -1054,7 +1127,8 @@ class DiagTUINode(Node):
             self.lifecycle_statuses[node_name] = LifecycleStatus(name=node_name)
 
     def _check_lifecycle_nodes(self):
-        """Query lifecycle state of Nav2 nodes.
+        """
+        Query lifecycle state of Nav2 nodes.
 
         Uses persistent service clients and properly handles async responses.
         Checks are non-blocking - results are processed on the next timer cycle.
@@ -1066,7 +1140,17 @@ class DiagTUINode(Node):
 
             # First, check if we have a pending future from a previous call
             if node_name in self._pending_lifecycle_futures:
-                future = self._pending_lifecycle_futures[node_name]
+                future, issued_at = self._pending_lifecycle_futures[node_name]
+                if not future.done() and (
+                    time.monotonic() - issued_at > 2 * self.lifecycle_check_interval
+                ):
+                    # Target node likely died mid-call; abandon the future so
+                    # the next cycle re-issues instead of waiting forever
+                    future.cancel()
+                    with self._status_lock:
+                        self.lifecycle_statuses[node_name].state = 'error'
+                    del self._pending_lifecycle_futures[node_name]
+                    continue
                 if future.done():
                     try:
                         result = future.result()
@@ -1077,7 +1161,9 @@ class DiagTUINode(Node):
                                 ].state = result.current_state.label
                             else:
                                 self.lifecycle_statuses[node_name].state = 'error'
-                            self.lifecycle_statuses[node_name].last_check = time.time()
+                            self.lifecycle_statuses[
+                                node_name
+                            ].last_check = time.monotonic()
                     except Exception as e:
                         with self._status_lock:
                             self.lifecycle_statuses[node_name].state = 'error'
@@ -1111,7 +1197,10 @@ class DiagTUINode(Node):
 
                 # Issue async call and store future for next cycle
                 future = client.call_async(GetState.Request())
-                self._pending_lifecycle_futures[node_name] = future
+                self._pending_lifecycle_futures[node_name] = (
+                    future,
+                    time.monotonic(),
+                )
 
             except Exception as e:
                 with self._status_lock:
@@ -1164,6 +1253,7 @@ class DiagTUI:
         self._net_neighbors: List[Dict[str, str]] = []  # Cached neighbor list
         self._net_last_sel = -1  # Track selection changes to refresh neighbors
         self._net_neighbor_scroll = 0  # Scroll offset for neighbor list
+        self._net_thread: Optional[threading.Thread] = None  # Background fetcher
         self._dns_cache: Dict[str, str] = {}  # IP -> hostname cache
         self._dns_thread: Optional[threading.Thread] = None  # Background DNS resolver
 
@@ -1219,20 +1309,28 @@ class DiagTUI:
         except curses.error:
             pass
 
-    def draw_box(self, y: int, x: int, h: int, w: int, title: str = ''):
-        """Draw a box with optional title using ASCII characters."""
+    def draw_box(
+        self, y: int, x: int, h: int, w: int, title: str = '', focused: bool = False
+    ):
+        """
+        Draw a box with optional title using ASCII characters.
+
+        A focused box is drawn in the INFO color to highlight the panel
+        that currently receives scroll keys.
+        """
+        attr = curses.color_pair(self.COLOR_INFO) if focused else 0
         # Top border
-        self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+')
+        self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', attr)
         # Title
         if title:
             title_str = f' {title} '
-            self.safe_addstr(y, x + 2, title_str, curses.A_BOLD)
+            self.safe_addstr(y, x + 2, title_str, curses.A_BOLD | attr)
         # Sides
         for i in range(1, h - 1):
-            self.safe_addstr(y + i, x, '|')
-            self.safe_addstr(y + i, x + w - 1, '|')
+            self.safe_addstr(y + i, x, '|', attr)
+            self.safe_addstr(y + i, x + w - 1, '|', attr)
         # Bottom border
-        self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+')
+        self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', attr)
 
     def get_status_attr(self, status: str) -> int:
         """Get curses attribute for status string."""
@@ -1333,17 +1431,7 @@ class DiagTUI:
             end = min(scroll + max_items, len(topic_items))
             title = f'TOPICS ({start}-{end} of {len(topic_items)})'
 
-        border_attr = curses.color_pair(self.COLOR_INFO) if is_focused else 0
-        self.draw_box(y, x, h, w, title)
-        if is_focused:
-            # Redraw borders with focus color
-            self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', border_attr)
-            for i in range(1, h - 1):
-                self.safe_addstr(y + i, x, '|', border_attr)
-                self.safe_addstr(y + i, x + w - 1, '|', border_attr)
-            self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', border_attr)
-            title_str = f' {title} '
-            self.safe_addstr(y, x + 2, title_str, curses.A_BOLD | border_attr)
+        self.draw_box(y, x, h, w, title, focused=is_focused)
 
         row = y + 1
         # Header
@@ -1353,7 +1441,7 @@ class DiagTUI:
         self.safe_addstr(row, x + 2, '-' * (w - 4))
         row += 1
 
-        visible_items = topic_items[scroll : scroll + max_items]
+        visible_items = topic_items[scroll:scroll + max_items]
         for name, status in visible_items:
             if row >= y + h - 1:
                 break
@@ -1394,15 +1482,7 @@ class DiagTUI:
             end = min(scroll + max_items, len(tf_items))
             title = f'TF FRAMES ({start}-{end} of {len(tf_items)})'
 
-        self.draw_box(y, x, h, w, title)
-        if is_focused:
-            border_attr = curses.color_pair(self.COLOR_INFO)
-            self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', border_attr)
-            for i in range(1, h - 1):
-                self.safe_addstr(y + i, x, '|', border_attr)
-                self.safe_addstr(y + i, x + w - 1, '|', border_attr)
-            self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', border_attr)
-            self.safe_addstr(y, x + 2, f' {title} ', curses.A_BOLD | border_attr)
+        self.draw_box(y, x, h, w, title, focused=is_focused)
 
         row = y + 1
         # Header
@@ -1412,7 +1492,7 @@ class DiagTUI:
         self.safe_addstr(row, x + 2, '-' * (w - 4))
         row += 1
 
-        visible_items = tf_items[scroll : scroll + max_items]
+        visible_items = tf_items[scroll:scroll + max_items]
         for tf_status in visible_items:
             if row >= y + h - 1:
                 break
@@ -1450,15 +1530,7 @@ class DiagTUI:
             end = min(scroll + max_items, len(lifecycle_items))
             title = f'LIFECYCLE ({start}-{end} of {len(lifecycle_items)})'
 
-        self.draw_box(y, x, h, w, title)
-        if is_focused:
-            border_attr = curses.color_pair(self.COLOR_INFO)
-            self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', border_attr)
-            for i in range(1, h - 1):
-                self.safe_addstr(y + i, x, '|', border_attr)
-                self.safe_addstr(y + i, x + w - 1, '|', border_attr)
-            self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', border_attr)
-            self.safe_addstr(y, x + 2, f' {title} ', curses.A_BOLD | border_attr)
+        self.draw_box(y, x, h, w, title, focused=is_focused)
 
         row = y + 1
         # Header
@@ -1468,7 +1540,7 @@ class DiagTUI:
         self.safe_addstr(row, x + 2, '-' * (w - 4))
         row += 1
 
-        visible_items = lifecycle_items[scroll : scroll + max_items]
+        visible_items = lifecycle_items[scroll:scroll + max_items]
         for name, status in visible_items:
             if row >= y + h - 1:
                 break
@@ -1490,15 +1562,7 @@ class DiagTUI:
             tree = dict(self.node.tf_tree_data)
 
         if not tree:
-            self.draw_box(y, x, h, w, 'TF TREE')
-            if is_focused:
-                border_attr = curses.color_pair(self.COLOR_INFO)
-                self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', border_attr)
-                for i in range(1, h - 1):
-                    self.safe_addstr(y + i, x, '|', border_attr)
-                    self.safe_addstr(y + i, x + w - 1, '|', border_attr)
-                self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', border_attr)
-                self.safe_addstr(y, x + 2, ' TF TREE ', curses.A_BOLD | border_attr)
+            self.draw_box(y, x, h, w, 'TF TREE', focused=is_focused)
             self.safe_addstr(
                 y + 1,
                 x + 2,
@@ -1548,22 +1612,14 @@ class DiagTUI:
             end = min(scroll + max_items, len(lines))
             title = f'TF TREE ({start}-{end} of {len(lines)})'
 
-        self.draw_box(y, x, h, w, title)
-        if is_focused:
-            border_attr = curses.color_pair(self.COLOR_INFO)
-            self.safe_addstr(y, x, '+' + '-' * (w - 2) + '+', border_attr)
-            for i in range(1, h - 1):
-                self.safe_addstr(y + i, x, '|', border_attr)
-                self.safe_addstr(y + i, x + w - 1, '|', border_attr)
-            self.safe_addstr(y + h - 1, x, '+' + '-' * (w - 2) + '+', border_attr)
-            self.safe_addstr(y, x + 2, f' {title} ', curses.A_BOLD | border_attr)
+        self.draw_box(y, x, h, w, title, focused=is_focused)
 
         row = y + 1
         # Frame count header
         self.safe_addstr(row, x + 2, f'{len(tree)} frames', curses.A_DIM)
         row += 1
 
-        visible_lines = lines[scroll : scroll + max_items]
+        visible_lines = lines[scroll:scroll + max_items]
         for prefix_str, frame_name, status in visible_lines:
             if row >= y + h - 1:
                 break
@@ -1639,7 +1695,8 @@ class DiagTUI:
 
     @staticmethod
     def _get_network_interfaces() -> List[Dict[str, str]]:
-        """Get all IPv4 network interfaces and their addresses.
+        """
+        Get all IPv4 network interfaces and their addresses.
 
         Uses /proc/net and socket to avoid external dependencies.
         """
@@ -1773,6 +1830,31 @@ class DiagTUI:
         )
         return neighbors
 
+    def _start_network_fetch(self) -> bool:
+        """
+        Refresh interface and neighbor data on a background thread.
+
+        The `ip` subprocess calls can block for seconds, so they must stay
+        off the draw loop. Returns True if a fetch was started, False if one
+        is already in flight.
+        """
+        if self._net_thread is not None and self._net_thread.is_alive():
+            return False
+
+        def fetch():
+            ifaces = self._get_network_interfaces()
+            self._net_ifaces = ifaces
+            entries = [e for e in ifaces if e['iface'] != 'hostname']
+            sel = min(self._net_sel, len(entries) - 1)
+            self._net_neighbors = (
+                self._get_neighbors(entries[sel]['iface']) if sel >= 0 else []
+            )
+            self._net_ifaces_ts = time.monotonic()
+
+        self._net_thread = threading.Thread(target=fetch, daemon=True)
+        self._net_thread.start()
+        return True
+
     def _resolve_neighbors_dns(self):
         """Apply cached DNS hostnames and kick off background resolution for new IPs."""
         ips_to_resolve = []
@@ -1807,11 +1889,14 @@ class DiagTUI:
             return
         max_y, max_x = self.stdscr.getmaxyx()
 
-        # Refresh interface list with TTL to avoid per-frame subprocess calls
-        now = time.time()
-        if now - self._net_ifaces_ts > self._net_cache_ttl:
-            self._net_ifaces = self._get_network_interfaces()
-            self._net_ifaces_ts = now
+        # Refresh interface/neighbor data in the background: on a TTL, and
+        # immediately when the selected interface changes
+        now = time.monotonic()
+        sel_changed = self._net_sel != self._net_last_sel
+        if sel_changed or now - self._net_ifaces_ts > self._net_cache_ttl:
+            if self._start_network_fetch() and sel_changed:
+                self._net_last_sel = self._net_sel
+                self._net_neighbor_scroll = 0
 
         # Strip hostname entry for display separately
         hostname = ''
@@ -1825,16 +1910,6 @@ class DiagTUI:
             self._net_sel = max(0, min(self._net_sel, len(ifaces) - 1))
         else:
             self._net_sel = 0
-
-        # Refresh neighbors when selection changes
-        if self._net_sel != self._net_last_sel:
-            self._net_last_sel = self._net_sel
-            self._net_neighbor_scroll = 0
-            if ifaces:
-                sel_iface = ifaces[self._net_sel]['iface']
-                self._net_neighbors = self._get_neighbors(sel_iface)
-            else:
-                self._net_neighbors = []
 
         # Resolve hostnames asynchronously (applies cache, starts bg thread for new IPs)
         self._resolve_neighbors_dns()
@@ -1922,7 +1997,7 @@ class DiagTUI:
         self._net_neighbor_scroll = max(0, min(self._net_neighbor_scroll, max_scroll))
 
         visible_neighbors = self._net_neighbors[
-            self._net_neighbor_scroll : self._net_neighbor_scroll + neighbor_area_h
+            self._net_neighbor_scroll:self._net_neighbor_scroll + neighbor_area_h
         ]
 
         for entry in visible_neighbors:
@@ -1973,7 +2048,10 @@ class DiagTUI:
 
         # Footer
         count = len(self._net_neighbors)
-        footer = f' {count} neighbor(s) | Up/Down:select interface  PgUp/PgDn:scroll neighbors  n/Esc:close '
+        footer = (
+            f' {count} neighbor(s) | Up/Down:select interface  '
+            'PgUp/PgDn:scroll neighbors  n/Esc:close '
+        )
         self.safe_addstr(max_y - 1, 0, footer.ljust(max_x), curses.A_REVERSE)
 
     @staticmethod
@@ -2028,7 +2106,7 @@ class DiagTUI:
         max_scroll = max(0, len(events) - area_h)
         self._event_scroll = max(0, min(self._event_scroll, max_scroll))
 
-        visible = events[self._event_scroll : self._event_scroll + area_h]
+        visible = events[self._event_scroll:self._event_scroll + area_h]
         for evt in visible:
             if row >= max_y - 1:
                 break
@@ -2045,7 +2123,10 @@ class DiagTUI:
         total = len(events)
         showing_start = self._event_scroll + 1
         showing_end = min(self._event_scroll + area_h, total)
-        footer = f' {total} events | showing {showing_start}-{showing_end} | Up/Down/PgUp/PgDn:scroll  v/Esc:close '
+        footer = (
+            f' {total} events | showing {showing_start}-{showing_end} | '
+            'Up/Down/PgUp/PgDn:scroll  v/Esc:close '
+        )
         self.safe_addstr(max_y - 1, 0, footer.ljust(max_x), curses.A_REVERSE)
 
     def draw_msg_preview(self):
@@ -2123,7 +2204,7 @@ class DiagTUI:
             self._preview_scroll = max(0, min(self._preview_scroll, max_scroll))
 
             row = 2
-            for line in lines[self._preview_scroll : self._preview_scroll + area_h]:
+            for line in lines[self._preview_scroll:self._preview_scroll + area_h]:
                 if row >= max_y - 2:
                     break
                 # Split key: value for coloring
@@ -2138,14 +2219,17 @@ class DiagTUI:
                     self.safe_addstr(
                         row,
                         left_w + 2 + colon + 2,
-                        str(line[colon + 2 :])[: right_w - colon - 6],
+                        str(line[colon + 2:])[: right_w - colon - 6],
                     )
                 else:
                     self.safe_addstr(row, left_w + 2, line[: right_w - 4])
                 row += 1
 
         # Footer
-        footer = f' {len(topic_names)} topics | Up/Down:select  PgUp/PgDn:scroll detail  p/Esc:close '
+        footer = (
+            f' {len(topic_names)} topics | Up/Down:select  '
+            'PgUp/PgDn:scroll detail  p/Esc:close '
+        )
         self.safe_addstr(max_y - 1, 0, footer.ljust(max_x), curses.A_REVERSE)
 
     def _draw_yaml_line(self, row: int, col: int, text: str, max_w: int):
@@ -2199,7 +2283,7 @@ class DiagTUI:
 
         if colon_idx >= 0:
             key_part = rest[: colon_idx + 1]
-            value_part = rest[colon_idx + 1 :]
+            value_part = rest[colon_idx + 1:]
 
             # Draw key
             self.safe_addstr(
@@ -2264,6 +2348,21 @@ class DiagTUI:
         [0x40, 0x80],  # row 3
     ]
 
+    def _plot_dot(self, cells: List[List[int]], px: int, py: int):
+        """
+        Set the braille dot for pixel (px, py) in a character-cell grid.
+
+        Each character cell covers 2x4 pixels; out-of-bounds pixels are
+        silently ignored.
+        """
+        if px < 0 or py < 0:
+            return
+        cell_y = py // 4
+        cell_x = px // 2
+        if cell_y >= len(cells) or cell_x >= len(cells[0]):
+            return
+        cells[cell_y][cell_x] |= self._BRAILLE_DOT[py % 4][px % 2]
+
     def draw_lidar_view(self):
         """Draw full-screen LiDAR scan visualization using braille characters."""
         if self.stdscr is None:
@@ -2308,7 +2407,7 @@ class DiagTUI:
 
         # Title bar
         if has_data:
-            age = time.time() - scan_ts
+            age = time.monotonic() - scan_ts
             vr = self._lidar_view_range if self._lidar_view_range > 0 else range_max
             title = (
                 f' LIDAR SCAN | {num_pts} pts | '
@@ -2371,40 +2470,18 @@ class DiagTUI:
                 r_px = ring_r * scale
                 for deg in range(360):
                     theta = math.radians(deg)
-                    px = int(cx - r_px * math.sin(theta))
-                    py = int(cy - r_px * math.cos(theta))
-                    if 0 <= px < px_w and 0 <= py < px_h:
-                        cell_x = px // 2
-                        cell_y = py // 4
-                        dot_x = px % 2
-                        dot_y = py % 4
-                        if 0 <= cell_x < chart_w and 0 <= cell_y < chart_h:
-                            grid_cells[cell_y][cell_x] |= self._BRAILLE_DOT[dot_y][
-                                dot_x
-                            ]
+                    self._plot_dot(
+                        grid_cells,
+                        int(cx - r_px * math.sin(theta)),
+                        int(cy - r_px * math.cos(theta)),
+                    )
                 ring_r += ring_step
 
             # Draw cross axes through center
             for i in range(px_h):
-                # Vertical line (forward axis)
-                px = int(cx)
-                if 0 <= px < px_w and 0 <= i < px_h:
-                    cell_x = px // 2
-                    cell_y = i // 4
-                    dot_x = px % 2
-                    dot_y = i % 4
-                    if 0 <= cell_x < chart_w and 0 <= cell_y < chart_h:
-                        grid_cells[cell_y][cell_x] |= self._BRAILLE_DOT[dot_y][dot_x]
+                self._plot_dot(grid_cells, int(cx), i)  # Vertical (forward axis)
             for i in range(px_w):
-                # Horizontal line (left-right axis)
-                py = int(cy)
-                if 0 <= i < px_w and 0 <= py < px_h:
-                    cell_x = i // 2
-                    cell_y = py // 4
-                    dot_x = i % 2
-                    dot_y = py % 4
-                    if 0 <= cell_x < chart_w and 0 <= cell_y < chart_h:
-                        grid_cells[cell_y][cell_x] |= self._BRAILLE_DOT[dot_y][dot_x]
+                self._plot_dot(grid_cells, i, int(cy))  # Horizontal (left-right)
 
         # Plot scan points
         angle = angle_min
@@ -2412,15 +2489,11 @@ class DiagTUI:
             if range_min <= r <= range_max and math.isfinite(r):
                 # ROS: x=r*cos(a) forward, y=r*sin(a) left
                 # Screen: x right, y down; forward=up, left=left
-                px = int(cx - r * math.sin(angle) * scale)
-                py = int(cy - r * math.cos(angle) * scale)
-                if 0 <= px < px_w and 0 <= py < px_h:
-                    cell_x = px // 2
-                    cell_y = py // 4
-                    dot_x = px % 2
-                    dot_y = py % 4
-                    if 0 <= cell_x < chart_w and 0 <= cell_y < chart_h:
-                        cells[cell_y][cell_x] |= self._BRAILLE_DOT[dot_y][dot_x]
+                self._plot_dot(
+                    cells,
+                    int(cx - r * math.sin(angle) * scale),
+                    int(cy - r * math.cos(angle) * scale),
+                )
             angle += angle_inc
 
         # Render braille characters to screen
@@ -2529,28 +2602,18 @@ class DiagTUI:
                 origin_y = mg.origin_y
                 map_ts = mg.timestamp
 
-        # Try TF lookup for robot position in map frame
+        # Robot pose in map frame, cached by the node's TF timer so the
+        # draw loop never blocks on a TF lookup
         robot_x = robot_y = robot_yaw = None
-        try:
-            transform = self.node.tf_buffer.lookup_transform(
-                'map',
-                'base_link',
-                rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05),
-            )
-            robot_x = transform.transform.translation.x
-            robot_y = transform.transform.translation.y
-            q = transform.transform.rotation
-            siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-            cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-            robot_yaw = math.atan2(siny_cosp, cosy_cosp)
-        except Exception:
-            pass
+        with self.node._status_lock:
+            pose = self.node.map_robot_pose
+        if pose is not None:
+            robot_x, robot_y, robot_yaw = pose
 
         # Title bar
         mode_str = 'follow' if self._map_follow_robot else 'pan'
         if has_data:
-            age = time.time() - map_ts
+            age = time.monotonic() - map_ts
             vr = (
                 self._map_view_range
                 if self._map_view_range > 0
@@ -2792,6 +2855,7 @@ class DiagTUI:
         scroll_y = 0  # First visible line
         scroll_x = 0  # First visible column
         modified = False
+        saved = False
         status_msg = 'READ-ONLY (installed config)' if read_only else ''
 
         # Switch to blocking input
@@ -2844,7 +2908,7 @@ class DiagTUI:
                         ln_str = f'{line_idx + 1:>4} '
                         self.safe_addstr(row, 0, ln_str, curses.A_DIM)
                         # Line content (scrolled horizontally) with highlighting
-                        visible = lines[line_idx][scroll_x : scroll_x + text_w]
+                        visible = lines[line_idx][scroll_x:scroll_x + text_w]
                         self._draw_yaml_line(row, gutter_w, visible, text_w)
                     else:
                         self.safe_addstr(row, 0, '   ~ ', curses.A_DIM)
@@ -2910,7 +2974,8 @@ class DiagTUI:
                         with open(config_path, 'w') as f:
                             f.write(content)
                         modified = False
-                        status_msg = 'Saved! Restart (q then relaunch) to apply.'
+                        saved = True
+                        status_msg = 'Saved - applies when editor closes'
                     except PermissionError:
                         status_msg = (
                             'ERROR: Permission denied (installed config is read-only)'
@@ -2922,12 +2987,14 @@ class DiagTUI:
                 elif key == 27:
                     if modified:
                         # Confirm discard - draw prompt
+                        warn = (
+                            ' Unsaved changes! Press Esc again to discard, '
+                            'any other key to resume '
+                        )
                         self.safe_addstr(
                             max_y - 1,
                             0,
-                            ' Unsaved changes! Press Esc again to discard, any other key to resume '.ljust(
-                                max_x
-                            ),
+                            warn.ljust(max_x),
                             curses.color_pair(self.COLOR_WARN) | curses.A_REVERSE,
                         )
                         self.stdscr.refresh()
@@ -2956,7 +3023,7 @@ class DiagTUI:
                 elif key == curses.KEY_DC:
                     line = lines[cursor_y]
                     if cursor_x < len(line):
-                        lines[cursor_y] = line[:cursor_x] + line[cursor_x + 1 :]
+                        lines[cursor_y] = line[:cursor_x] + line[cursor_x + 1:]
                         modified = True
                     elif cursor_y < len(lines) - 1:
                         lines[cursor_y] += lines[cursor_y + 1]
@@ -3000,122 +3067,137 @@ class DiagTUI:
             self.stdscr.nodelay(True)
             self.stdscr.timeout(self.refresh_ms)
 
+        if saved:
+            # Apply the edited config by restarting with the same robot.
+            # Note: edits to an installed config survive only until the next
+            # colcon build overwrites the share directory.
+            self.new_robot_name = self.node.robot_name
+            self.running = False
+
+    def _build_report_lines(self) -> List[str]:
+        """
+        Build the plain-text status report.
+
+        Shared by export_snapshot and simple (non-TTY) mode so the two
+        outputs cannot drift apart.
+        """
+        with self.node._status_lock:
+            topic_items = list(self.node.topic_statuses.items())
+            tf_items = list(self.node.tf_statuses)
+            lifecycle_items = list(self.node.lifecycle_statuses.items())
+            tree = dict(self.node.tf_tree_data)
+            joy = JoystickStatus(
+                device_path=self.node.joystick_status.device_path,
+                device_connected=self.node.joystick_status.device_connected,
+                num_axes=self.node.joystick_status.num_axes,
+                num_buttons=self.node.joystick_status.num_buttons,
+                last_msg_time=self.node.joystick_status.last_msg_time,
+                connection_type=self.node.joystick_status.connection_type,
+            )
+            cv = CmdVelStatus(
+                linear_x=self.node.cmd_vel_status.linear_x,
+                linear_y=self.node.cmd_vel_status.linear_y,
+                angular_z=self.node.cmd_vel_status.angular_z,
+                last_time=self.node.cmd_vel_status.last_time,
+            )
+            config_files = list(self.node.config_file_statuses)
+            events = list(self.node.event_log)
+
+        lines: List[str] = []
+        lines.append('\n[TOPICS]')
+        for name, status in topic_items:
+            rate_str = f'{status.actual_hz:.1f}Hz' if status.actual_hz > 0 else '---'
+            bw_str = self._fmt_bandwidth(status.bandwidth_bps)
+            lines.append(
+                f'  {status.topic:<25} {rate_str:>8} {bw_str:>5}  [{status.status}]'
+            )
+
+        lines.append('\n[TF FRAMES]')
+        for tf_status in tf_items:
+            status_str = 'OK' if tf_status.connected else 'FAIL'
+            lines.append(
+                f'  {tf_status.parent} -> {tf_status.child:<15} '
+                f'[{status_str}] {tf_status.description}'
+            )
+
+        lines.append('\n[LIFECYCLE NODES]')
+        for name, status in lifecycle_items:
+            lines.append(f'  {name:<22} [{status.state}]')
+
+        lines.append('\n[TF TREE]')
+        if not tree:
+            lines.append('  No TF frames detected')
+        else:
+            roots = sorted(name for name, data in tree.items() if not data['parent'])
+
+            def fmt_tree(frame, prefix='', is_last=True):
+                data = tree.get(frame, {'children': [], 'status': 'OK'})
+                connector = prefix + ('\\-' if is_last else '|-')
+                if not prefix:
+                    connector = ''
+                lines.append(f"  {connector}{frame} [{data['status']}]")
+                children = data.get('children', [])
+                for i, child in enumerate(children):
+                    ext = '    ' if is_last else '|   '
+                    child_prefix = prefix + ext if prefix else '  '
+                    fmt_tree(child, child_prefix, i == len(children) - 1)
+
+            for root in roots:
+                fmt_tree(root)
+
+        lines.append('\n[JOYSTICK]')
+        if joy.connection_type == 'local':
+            lines.append(
+                f'  Device: {joy.device_path} (LOCAL)  '
+                f'Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [OK]'
+            )
+        elif joy.connection_type == 'remote':
+            lines.append(
+                f'  Remote joystick  '
+                f'Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [REMOTE]'
+            )
+        elif joy.connection_type == 'idle':
+            lines.append(f'  Device: {joy.device_path}  [IDLE - no messages]')
+        else:
+            lines.append('  No joystick device detected  [NONE]')
+
+        lines.append('\n[CMD_VEL]')
+        now_t = time.monotonic()
+        if cv.last_time > 0 and (now_t - cv.last_time < self.node.stale_data_timeout):
+            lines.append(f'  linear: x={cv.linear_x:.3f} y={cv.linear_y:.3f}')
+            lines.append(f'  angular: z={cv.angular_z:.3f}')
+        else:
+            lines.append('  No recent cmd_vel data')
+
+        if config_files:
+            lines.append('\n[CONFIG FILES]')
+            for cf in config_files:
+                status_str = 'EXISTS' if cf.exists else 'MISSING'
+                lines.append(f'  {cf.path:<40} [{status_str}] {cf.description}')
+
+        if events:
+            lines.append('\n[EVENT LOG] (last 10)')
+            for evt in list(reversed(events))[:10]:
+                ts_str = time.strftime('%H:%M:%S', time.localtime(evt.timestamp))
+                lines.append(
+                    f'  {ts_str}  {evt.source:<24} '
+                    f'{evt.old_status} -> {evt.new_status}'
+                )
+
+        return lines
+
     def export_snapshot(self):
         """Export current state to a text file."""
         try:
             ts = time.strftime('%Y%m%d_%H%M%S')
-            filename = f'diagnostics_{ts}.txt'
-
-            with self.node._status_lock:
-                topic_items = list(self.node.topic_statuses.items())
-                tf_items = list(self.node.tf_statuses)
-                lifecycle_items = list(self.node.lifecycle_statuses.items())
-                tree = dict(self.node.tf_tree_data)
-                joy = JoystickStatus(
-                    device_path=self.node.joystick_status.device_path,
-                    device_connected=self.node.joystick_status.device_connected,
-                    num_axes=self.node.joystick_status.num_axes,
-                    num_buttons=self.node.joystick_status.num_buttons,
-                    last_msg_time=self.node.joystick_status.last_msg_time,
-                    connection_type=self.node.joystick_status.connection_type,
-                )
-                cv = CmdVelStatus(
-                    linear_x=self.node.cmd_vel_status.linear_x,
-                    linear_y=self.node.cmd_vel_status.linear_y,
-                    angular_z=self.node.cmd_vel_status.angular_z,
-                    last_time=self.node.cmd_vel_status.last_time,
-                )
-                config_files = list(self.node.config_file_statuses)
-                events = list(self.node.event_log)
+            filename = os.path.abspath(f'diagnostics_{ts}.txt')
 
             lines = []
             lines.append('=' * 70)
             lines.append(f' ROS2 DIAG TUI [{self.node.robot_name}] - Snapshot')
             lines.append(f" Exported: {time.strftime('%Y-%m-%d %H:%M:%S')}")
             lines.append('=' * 70)
-
-            lines.append('\n[TOPICS]')
-            for name, status in topic_items:
-                rate_str = (
-                    f'{status.actual_hz:.1f}Hz' if status.actual_hz > 0 else '---'
-                )
-                bw_str = self._fmt_bandwidth(status.bandwidth_bps)
-                lines.append(
-                    f'  {status.topic:<25} {rate_str:>8} {bw_str:>5}  [{status.status}]'
-                )
-
-            lines.append('\n[TF FRAMES]')
-            for tf_status in tf_items:
-                status_str = 'OK' if tf_status.connected else 'FAIL'
-                lines.append(
-                    f'  {tf_status.parent} -> {tf_status.child:<15} [{status_str}] {tf_status.description}'
-                )
-
-            lines.append('\n[LIFECYCLE NODES]')
-            for name, status in lifecycle_items:
-                lines.append(f'  {name:<22} [{status.state}]')
-
-            lines.append('\n[TF TREE]')
-            if not tree:
-                lines.append('  No TF frames detected')
-            else:
-                roots = sorted(
-                    name for name, data in tree.items() if not data['parent']
-                )
-
-                def fmt_tree(frame, prefix='', is_last=True):
-                    data = tree.get(frame, {'children': [], 'status': 'OK'})
-                    connector = prefix + ('\\-' if is_last else '|-')
-                    if not prefix:
-                        connector = ''
-                    lines.append(f"  {connector}{frame} [{data['status']}]")
-                    children = data.get('children', [])
-                    for i, child in enumerate(children):
-                        ext = '    ' if is_last else '|   '
-                        child_prefix = prefix + ext if prefix else '  '
-                        fmt_tree(child, child_prefix, i == len(children) - 1)
-
-                for i, root in enumerate(roots):
-                    fmt_tree(root)
-
-            lines.append('\n[JOYSTICK]')
-            if joy.connection_type == 'local':
-                lines.append(
-                    f'  Device: {joy.device_path} (LOCAL)  Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [OK]'
-                )
-            elif joy.connection_type == 'remote':
-                lines.append(
-                    f'  Remote joystick  Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [REMOTE]'
-                )
-            elif joy.connection_type == 'idle':
-                lines.append(f'  Device: {joy.device_path}  [IDLE - no messages]')
-            else:
-                lines.append('  No joystick device detected  [NONE]')
-
-            lines.append('\n[CMD_VEL]')
-            now_t = time.time()
-            if cv.last_time > 0 and (
-                now_t - cv.last_time < self.node.stale_data_timeout
-            ):
-                lines.append(f'  linear: x={cv.linear_x:.3f} y={cv.linear_y:.3f}')
-                lines.append(f'  angular: z={cv.angular_z:.3f}')
-            else:
-                lines.append('  No recent cmd_vel data')
-
-            if config_files:
-                lines.append('\n[CONFIG FILES]')
-                for cf in config_files:
-                    status_str = 'EXISTS' if cf.exists else 'MISSING'
-                    lines.append(f'  {cf.path:<40} [{status_str}] {cf.description}')
-
-            if events:
-                lines.append('\n[EVENT LOG] (last 10)')
-                for evt in list(reversed(events))[:10]:
-                    ts_str = time.strftime('%H:%M:%S', time.localtime(evt.timestamp))
-                    lines.append(
-                        f'  {ts_str}  {evt.source:<24} {evt.old_status} -> {evt.new_status}'
-                    )
-
+            lines.extend(self._build_report_lines())
             lines.append('\n' + '=' * 70)
             domain_id = os.environ.get('ROS_DOMAIN_ID', '0')
             lines.append(f'ROS_DOMAIN_ID: {domain_id}')
@@ -3124,10 +3206,10 @@ class DiagTUI:
                 f.write('\n'.join(lines) + '\n')
 
             self._status_msg = f'Snapshot saved to {filename}'
-            self._status_msg_time = time.time()
+            self._status_msg_time = time.monotonic()
         except Exception as e:
             self._status_msg = f'Export failed: {e}'
-            self._status_msg_time = time.time()
+            self._status_msg_time = time.monotonic()
 
     def prompt_domain_id(self) -> Optional[int]:
         """Show a popup prompt for entering a new ROS_DOMAIN_ID. Returns the ID or None."""
@@ -3255,7 +3337,7 @@ class DiagTUI:
                 return chosen
 
     def run_curses(self, stdscr):
-        """Main curses loop."""
+        """Run the main curses loop."""
         self.stdscr = stdscr
         curses.curs_set(0)  # Hide cursor
         stdscr.nodelay(True)  # Non-blocking input
@@ -3297,7 +3379,7 @@ class DiagTUI:
                     if event_count > self._last_alert_idx:
                         with self.node._status_lock:
                             new_events = list(self.node.event_log)[
-                                self._last_alert_idx :
+                                self._last_alert_idx:
                             ]
                         critical_statuses = {
                             'CRIT',
@@ -3331,7 +3413,11 @@ class DiagTUI:
                 else:
                     # Normal dashboard view
                     # Title bar
-                    title = f' ROS2 DIAG TUI [{self.node.robot_name}] - q:quit r:robot d:domain e:edit n:net l:lidar m:map v:log p:preview a:alerts s:save h:help '
+                    title = (
+                        f' ROS2 DIAG TUI [{self.node.robot_name}] - '
+                        'q:quit r:robot d:domain e:edit n:net l:lidar m:map '
+                        'v:log p:preview a:alerts s:save h:help '
+                    )
                     self.safe_addstr(
                         0, 0, title.center(max_x), curses.A_REVERSE | curses.A_BOLD
                     )
@@ -3396,7 +3482,7 @@ class DiagTUI:
 
                     # Status bar
                     # Check for temporary status message (snapshot export etc.)
-                    now_t = time.time()
+                    now_t = time.monotonic()
                     if self._status_msg and (now_t - self._status_msg_time < 3.0):
                         self.safe_addstr(
                             max_y - 1,
@@ -3711,7 +3797,7 @@ class DiagTUI:
                 self.running = False
 
     def run_simple(self):
-        """Simple text output mode for non-TTY environments."""
+        """Render simple text output for non-TTY environments."""
         print('ROS2 DIAG TUI - Simple Mode (no TTY detected)')
         print('=' * 70)
         print('Press Ctrl+C to exit\n')
@@ -3724,122 +3810,7 @@ class DiagTUI:
                 print(f' ROS2 DIAG TUI [{self.node.robot_name}] - Simple Mode')
                 print('=' * 70)
 
-                # Snapshot all shared data under lock
-                with self.node._status_lock:
-                    topic_items = list(self.node.topic_statuses.items())
-                    tf_items = list(self.node.tf_statuses)
-                    lifecycle_items = list(self.node.lifecycle_statuses.items())
-                    tree = dict(self.node.tf_tree_data)
-                    joy = JoystickStatus(
-                        device_path=self.node.joystick_status.device_path,
-                        device_connected=self.node.joystick_status.device_connected,
-                        num_axes=self.node.joystick_status.num_axes,
-                        num_buttons=self.node.joystick_status.num_buttons,
-                        last_msg_time=self.node.joystick_status.last_msg_time,
-                        connection_type=self.node.joystick_status.connection_type,
-                    )
-                    cv = CmdVelStatus(
-                        linear_x=self.node.cmd_vel_status.linear_x,
-                        linear_y=self.node.cmd_vel_status.linear_y,
-                        angular_z=self.node.cmd_vel_status.angular_z,
-                        last_time=self.node.cmd_vel_status.last_time,
-                    )
-                    config_files = list(self.node.config_file_statuses)
-                    events = list(self.node.event_log)
-
-                # Topics
-                print('\n[TOPICS]')
-                for name, status in topic_items:
-                    rate_str = (
-                        f'{status.actual_hz:.1f}Hz' if status.actual_hz > 0 else '---'
-                    )
-                    bw_str = self._fmt_bandwidth(status.bandwidth_bps)
-                    print(
-                        f'  {status.topic:<25} {rate_str:>8} {bw_str:>5}  [{status.status}]'
-                    )
-
-                # TF Frames
-                print('\n[TF FRAMES]')
-                for tf_status in tf_items:
-                    status_str = 'OK' if tf_status.connected else 'FAIL'
-                    print(
-                        f'  {tf_status.parent} -> {tf_status.child:<15} [{status_str}] {tf_status.description}'
-                    )
-
-                # Lifecycle Nodes
-                print('\n[LIFECYCLE NODES]')
-                for name, status in lifecycle_items:
-                    print(f'  {name:<22} [{status.state}]')
-
-                # TF Tree
-                print('\n[TF TREE]')
-                if not tree:
-                    print('  No TF frames detected')
-                else:
-                    roots = sorted(
-                        name for name, data in tree.items() if not data['parent']
-                    )
-
-                    def print_tree(frame, prefix='', is_last=True):
-                        data = tree.get(frame, {'children': [], 'status': 'OK'})
-                        connector = prefix + ('\\-' if is_last else '|-')
-                        if not prefix:
-                            connector = ''
-                        print(f"  {connector}{frame} [{data['status']}]")
-                        children = data.get('children', [])
-                        for i, child in enumerate(children):
-                            ext = '    ' if is_last else '|   '
-                            child_prefix = prefix + ext if prefix else '  '
-                            print_tree(child, child_prefix, i == len(children) - 1)
-
-                    for i, root in enumerate(roots):
-                        print_tree(root)
-
-                # Joystick
-                print('\n[JOYSTICK]')
-                if joy.connection_type == 'local':
-                    print(
-                        f'  Device: {joy.device_path} (LOCAL)  '
-                        f'Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [OK]'
-                    )
-                elif joy.connection_type == 'remote':
-                    print(
-                        f'  Remote joystick  '
-                        f'Axes: {joy.num_axes}  Buttons: {joy.num_buttons}  [REMOTE]'
-                    )
-                elif joy.connection_type == 'idle':
-                    print(f'  Device: {joy.device_path}  [IDLE - no messages]')
-                else:
-                    print('  No joystick device detected  [NONE]')
-
-                # cmd_vel
-                print('\n[CMD_VEL]')
-                now_t = time.time()
-                if cv.last_time > 0 and (
-                    now_t - cv.last_time < self.node.stale_data_timeout
-                ):
-                    linear = math.sqrt(cv.linear_x**2 + cv.linear_y**2)
-                    print(f'  linear: {linear:.3f}m/s  angular: {cv.angular_z:.3f}r/s')
-                else:
-                    print('  No recent cmd_vel data')
-
-                # Config files
-                if config_files:
-                    print('\n[CONFIG FILES]')
-                    for cf in config_files:
-                        status_str = 'EXISTS' if cf.exists else 'MISSING'
-                        print(f'  {cf.path:<40} [{status_str}] {cf.description}')
-
-                # Event log (last 10)
-                if events:
-                    print('\n[EVENT LOG] (last 10)')
-                    for evt in list(reversed(events))[:10]:
-                        ts_str = time.strftime(
-                            '%H:%M:%S', time.localtime(evt.timestamp)
-                        )
-                        print(
-                            f'  {ts_str}  {evt.source:<24} {evt.old_status} -> {evt.new_status}'
-                        )
+                print('\n'.join(self._build_report_lines()))
 
                 print('\n' + '=' * 70)
                 domain_id = os.environ.get('ROS_DOMAIN_ID', '0')
@@ -3855,7 +3826,8 @@ class DiagTUI:
 
     def run(self):
         """Run the TUI - uses curses if TTY available, otherwise simple text."""
-        if os.isatty(sys.stdout.fileno()):
+        # Curses needs a TTY on both ends: stdout for drawing, stdin for keys
+        if os.isatty(sys.stdout.fileno()) and os.isatty(sys.stdin.fileno()):
             try:
                 curses.wrapper(self.run_curses)
             except curses.error as e:
@@ -3914,12 +3886,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_preflight(node: DiagTUINode, timeout: int):
-    """Run a preflight readiness check, printing a live checklist.
+    """
+    Run a preflight readiness check, printing a live checklist.
 
     Exits 0 when all critical items pass, exits 1 on timeout.
     """
     is_tty = os.isatty(sys.stdout.fileno())
-    start = time.time()
+    start = time.monotonic()
 
     # Build checklist of critical items
     critical_topics = [
@@ -3943,7 +3916,7 @@ def run_preflight(node: DiagTUINode, timeout: int):
     print(f'PREFLIGHT CHECK [{node.robot_name}] - timeout {timeout}s')
     print('=' * 60)
 
-    while time.time() - start < timeout:
+    while time.monotonic() - start < timeout:
         passed = 0
         total = len(all_checks)
         lines = []
@@ -3979,7 +3952,7 @@ def run_preflight(node: DiagTUINode, timeout: int):
                 if ok:
                     passed += 1
 
-        elapsed = time.time() - start
+        elapsed = time.monotonic() - start
         if is_tty:
             # Overwrite in-place
             print(f'\033[{len(lines) + 3}A', end='')
